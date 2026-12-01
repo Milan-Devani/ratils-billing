@@ -28,3 +28,42 @@
   - Use an **original product brand name, logo, and visual design** across the new React app, landing page, PDFs, and thermal receipts.
   - Never use `builds/512-posnic.png`, `posnic.svg`, or "Posnic" in product branding or domain names.
   - State provenance factually in legal notices only (*"Backend adapted in part from Posnic POS under AGPL-3.0-only; not affiliated with or endorsed by Posnic Innovations"*).
+
+---
+
+## 3. Third-Party Component Licenses & Eliminated Risks
+
+Auditing `THIRD-PARTY-NOTICES.md` and `api/package.json` uncovered several restrictive or risky components in stock Posnic that our new architecture **eliminates cleanly**:
+
+| Component in Stock Posnic | Original License / Terms | Risk | Disposition in New Architecture |
+|---|---|---|---|
+| **MongoDB Community Server (`mongod`)** | **SSPL-1.0** (Non-OSI copyleft) | Restrictive managed-hosting obligations | **ELIMINATED** — Migrating to **Supabase PostgreSQL** (PostgreSQL License, OSI-approved permissive) |
+| **amCharts 4** (`frontend/static/.../amcharts`) | **Commercial** (watermark license) | Cannot be used unwatermarked commercially without paid license | **ELIMINATED** — Legacy frontend discarded; using **Recharts** (`MIT`) |
+| **Dripicons & Typicons** (`frontend/static/style/icons`) | **CC BY-SA 4.0** | Share-alike & visible icon credit obligations | **ELIMINATED** — Legacy frontend discarded; using **Lucide React** (`ISC`) |
+| **`whatsapp-web.js` + Puppeteer** | Apache-2.0 code, **violates Meta WhatsApp ToS** | Merchant phone-number ban risk & headless Chromium memory bloat | **REMOVED from active runtime** — Standardized on official **Meta WhatsApp Cloud API** (`axios`, `MIT`) |
+| **Noto Sans Indic Receipt Fonts** | **SIL Open Font License 1.1** | Permissive; requires keeping `*-OFL.txt` notices | **SAFE TO RETAIN** for server-side Devanagari/Indic PDF invoice rendering |
+
+---
+
+## 4. License Compatibility of Planned New Stack & Tools
+
+| Library / Tool | License | Commercial & AGPL-3.0 Compatibility |
+|---|---|---|
+| React, React Router, Vite, Redux Toolkit | MIT | Fully compatible |
+| Tailwind CSS, Radix UI / shadcn/ui, Lucide React | MIT / ISC | Fully compatible |
+| React Hook Form, Zod, Recharts, Axios | MIT | Fully compatible |
+| `pg` (node-postgres), `connect-pg-simple`, `@supabase/supabase-js` | MIT / BSD | Fully compatible |
+| `express`, `helmet`, `cors`, `bcryptjs`, `jsonwebtoken`, `pdfkit`, `exceljs` | MIT | Fully compatible |
+| `bwip-js` / `jsbarcode` (Code 128 barcode rendering) | MIT | Fully compatible |
+| React Bits (`DavidHDev/react-bits`) | MIT + Commons Clause | Free for personal & commercial applications (only forbids reselling the component library itself) |
+| GSAP (`gsap`, `@gsap/react` + `ScrollTrigger`) | GSAP Standard No-Charge / Webflow free commercial license | Compatible for single-shop deployments without multi-tenant SaaS subscription paywalls |
+| Transitions.dev | Commercial-app friendly license (tooling MIT) | Free to ship inside unlimited commercial client applications |
+| Playwright (`@playwright/test`, `@playwright/cli`) | Apache-2.0 | Dev/QA dependency only; not shipped in runtime |
+
+---
+
+## 5. Attribution & Governance Rules (`AGENTS.md` & `CLAUDE.md`)
+
+1. **Human Contributors Only:** Never list any AI assistant, model, bot, or coding tool in `package.json`, git commit authors/co-authors, DCO sign-offs, changelogs, READMEs, or UI credits.
+2. **Verification Check:** Run `npm run check:attribution` (or verify git log & source headers) before finalizing commits or pull requests.
+

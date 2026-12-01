@@ -64,3 +64,47 @@ e:\New folder\Ratail-bills\
 - **Auth & Crypto:** `jsonwebtoken` (`^9.0.3`), `bcryptjs` (`^3.0.3`), `express-session` (`^1.19.0`), Node `crypto`.
 - **Validation & Documents:** `express-validator` (`^7.3.2`), `joi` (`^18.2.9`), `pdfkit` (`^0.20.2`), `exceljs` (`^4.4.0`), `qrcode` (`^1.5.4`).
 - **Integrations:** Meta WhatsApp Cloud API HTTP builder (`whatsapp-providers.js` via `axios`), legacy `whatsapp-web.js` scraper (`whatsapp.service.js`), `nodemailer`, `@getbrevo/brevo`, optional `@aws-sdk/client-s3`.
+
+---
+
+## 4. Authentication & Authorization Audit
+
+1. **Boot-Time Secret Verification (`api/src/config/verify-secrets.js`):** Refuses to start unless `JWT_SECRET`, `SESSION_SECRET`, `ENCRYPTION_KEY` (32 chars), and `ENCRYPTION_IV` (16 chars) are explicitly configured. No shared hardcoded secrets remain.
+2. **Hybrid Session + JWT Authentication (`api/src/middleware/auth.js`):**
+   - Supports `express-session` (`TenantAwareSessionStore` via `connect-mongo`) with reflected `X-XSRF-TOKEN` CSRF protection, plus `Authorization: Bearer <jwt>` and `jwt` `httpOnly` cookie.
+   - Tracks `authVersion` per user so password or role changes immediately invalidate previously issued tokens.
+   - Supports username/phone + `bcryptjs` password sign-in, allowing Indian shopkeepers to create accounts for sales staff who do not have personal email addresses.
+3. **Roles, POS Permissions & Manager PIN (`api/src/constants/roles.constants.js`, `api/src/controllers/authorizations.controller.js`):**
+   - Defines 8 system role presets (`owner`, `admin`, `store_manager`, `shift_supervisor`, `cashier`, `inventory_clerk`, `accountant`, `api`), granular `pos` permissions (`discount_apply`, `discount_max_percent`, `price_override`, `void_sale`, `refund`, etc.), and Manager PIN verification (`POST /api/authorizations/verify-pin`).
+4. **Audited Authorization Vulnerabilities to Fix During Migration:**
+   - `api/src/routes/index.js:71`: Route-level ACL (`enforceApiKeyAcl`) only runs on API keys, leaving browser/JWT requests dependent on ad-hoc controller checks (`invoices.controller.js:37` even uses fail-open `!== false`).
+   - `api/src/utils/pos-permission.util.js:16`: `canPos()` fails **OPEN** (`if (!pos) return true`) when `user.access.pos` is absent.
+   - Item and Sale endpoints return `company_price`, `cost_price`, and `total_companyprice` in JSON payloads even to `cashier` / `sales_staff` users.
+
+**Auth Architecture Decision:** Retain and harden **backend-managed authentication** (`bcryptjs` + `httpOnly` cookie/JWT + PostgreSQL session & `manager_approvals` tables) with centralized fail-closed RBAC middleware and response-level financial field redaction. Do **not** introduce Supabase Auth alongside backend auth, preventing dual-auth conflicts while preserving email-optional staff logins and in-screen Manager PIN approvals.
+
+---
+
+## 5. Environment Variables, Testing & Deployment Audit
+
+- **Current `.env.example` (`api/.env.example`):** Defines `JWT_SECRET`, `SESSION_SECRET`, `ENCRYPTION_KEY`, `ENCRYPTION_IV`, `MONGODB_URI`, `PORT`, `NODE_ENV`, plus optional S3/Brevo/MSG91/AI variables.
+- **Target Single-Shop Environment Contract:** Replaces `MONGODB_URI` with `DATABASE_URL` (Supabase PostgreSQL URI, backend-only), optional `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` (backend-only, never exposed in `VITE_*`), and optional Meta WhatsApp Cloud API credentials (`WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_WABA_ID`, `WHATSAPP_WEBHOOK_VERIFY_TOKEN`).
+- **Existing Testing Setup:** `api/` uses Jest 30 (`api/jest.ci.config.js`, `api/tests/unit`, `api/tests/*.integration.cjs`) backed by `mongodb-memory-server`. Desktop E2E tests previously lived outside `api/`. For the new stack, backend unit/integration tests will run against PostgreSQL transactions and full browser E2E suites will run via **Playwright** across desktop, tablet, and Android mobile viewports.
+
+---
+
+## 6. Skills & External Repositories Verification (Section 4)
+
+All 10 referenced GitHub repositories and local skill folders (`~/.claude/skills`, `~/.agents/skills`) were inspected prior to use:
+
+| Repository / Skill | Upstream Verified | Local Availability | How It Is Applied Safely |
+|---|---|---|---|
+| `Leonxlnx/taste-skill` | `README.md` & `SKILL.md` v2.5.1 | Not pre-installed locally; rules read from upstream | Drives Phase 2's 3 design directions, anti-slop rules, calm surfaces, ≥44px touch targets, and viewport gates |
+| `Manavarya09/design-extract` | `README.md` (`npx designlang <url>`) | Not pre-installed; **blocked on placeholder `[PASTE REFERENCE WEBSITE URL HERE]`** | Asking user for reference URL before running any extraction |
+| `DavidHDev/react-bits` | `README.md` (`@react-bits/*-JS-TW`) | Ready for Phase 4 (`JS-TW` flavor) | 1 hero text animation + 1 subtle background on public homepage only |
+| `greensock/gsap-skills` | `README.md` (`useGSAP`, `ScrollTrigger`) | Ready to install `gsap` + `@gsap/react` in Phase 4 | Subtle homepage hero scroll animation with `prefers-reduced-motion` guard |
+| `jakubantalik/transitions.dev` | `README.md` | Motion tokens & patterns verified | Subtle 120–160ms route transitions; zero delay on POS billing |
+| `pbakaus/impeccable` | `README.md` | Not pre-installed locally; rubric verified | Post-implementation homepage critique & polish in Phase 4 |
+| `microsoft/playwright-cli` | `README.md` | Installable via npm (`node` v24.13.0 verified) | Full browser testing, screenshots, and bug/retest tracking in Phases 4–7 |
+| `obra/superpowers`, `garrytan/gstack`, `open-gsd/gsd-core` | `README.md`s verified (`gsd-build/get-shit-done` archived Jun 26, 2026 → `open-gsd/gsd-core`) | Not pre-installed locally (local skills are SAST-only) | Combined without duplication: GSD spec docs → Superpowers TDD/root-cause → gstack review & evidence QA |
+
