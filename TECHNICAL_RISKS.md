@@ -1,0 +1,16 @@
+# Technical Risks & Mitigation Matrix
+
+Every risk below is derived directly from inspecting Posnic's actual codebase, Indian retail shop workflows, and the MongoDB-to-Supabase PostgreSQL migration scope.
+
+---
+
+## 1. Database Migration & Financial Integrity Risks
+
+| ID | Risk | Severity | Root Cause Found in Audit | Concrete Mitigation |
+|---|---|---|---|---|
+| **R-01** | **Dual MongoDB Driver Entanglement** (`Mongoose` + `BaseModel` native `MongoClient`) | Critical | 18 models use Mongoose while 27 repositories/controllers call `BaseModel.getCollection()` or `req.db.collection()` directly with 100+ `$unwind`/`$facet` pipelines | Introduce a clean PostgreSQL repository layer (`api/src/pg/`) powered by `pg` pool + transaction helper (`withTransaction(client => ...)`). Port pure services (`tax-engine`, `pricing-authority`, `tax-netting`) while replacing Mongo repositories module-by-module |
+| **R-02** | **Floating-Point Rounding Drift in GST & Totals** | High | Legacy code uses JS `Number` floats and `Math.round`, plus an intentional asymmetry between 2dp per-line tax and unrounded header tax (`tax-engine.js:15`) | Store all currency values in PostgreSQL as `NUMERIC(12,2)` (and quantities as `NUMERIC(12,3)`), perform integer minor-unit (paise) arithmetic in JS (`Money.toMinor`), and verify `cgst + sgst = total_tax` invariants on every line |
+| **R-03** | **Historical Profit Corruption When Purchase Cost Changes** | Critical | `sale.service.js:609` trusts client-sent `company_price_total` when `factor === 1`, and `receiving.model.js:248` overwrites `Item.cost_price` directly | Never accept cost from client requests. Compute weighted-average cost on purchase receipt in PostgreSQL, snapshot `unit_cost_at_sale` onto `sale_items` inside the sale transaction, and reverse exact `unit_cost_at_sale` on restocked returns |
+| **R-04** | **Race Conditions on Concurrent Last-Item Sales & Invoice Numbers** | High | Non-transactional sequential writes in `processSale()` and `pre('validate')` `find().sort({_id:-1})` sequence in `receiving.model.js:205` | Lock variant stock rows in deterministic `variant_id` sort order (`SELECT stock_qty FROM product_variants WHERE id = ANY($1) ORDER BY id FOR UPDATE`) to prevent deadlocks and overselling; allocate invoice/receiving/credit-note numbers via atomic `UPDATE invoice_sequences SET last_value = last_value + 1 ... RETURNING last_value` inside the transaction |
+| **R-05** | **Duplicate Sale / Payment Submissions on Slow Mobile Networks** | High | Shopkeepers on Android 4G/5G tap "Complete Sale" twice during latency spikes | Require client-generated UUID `idempotency_key` per checkout attempt, enforce `UNIQUE (idempotency_key)` on `sales` and `sale_payments`, disable submit button while in-flight, and return the committed invoice idempotently on retry |
+| **R-06** | **GSTR-1 / Credit-Note Period Misfiling** | High | `docs/INDIA_GST_RETURNS_GAPS.md`: returns stored inside `sales.items_return[]` were filtered by original sale date and dropped unregistered B2C credit notes | Store returns in dedicated `credit_notes` + `credit_note_items` tables with their own `credit_note_date`, buyer GST snapshot, and HSN code so GSTR-1 Table 9B (CDNR/CDNUR) and GSTR-3B net tax accurately in the return's filing month |
