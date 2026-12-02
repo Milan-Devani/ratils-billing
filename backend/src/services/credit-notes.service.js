@@ -162,19 +162,27 @@ async function createSaleReturn(saleId, payload = {}, actor) {
       const split = splitGstAmount(round2(Number(sItem.tax_amount) * ratio), sale.is_inter_state);
       const lineTot = round2(lineTaxable + split.total);
       const condition = rl.restock_condition === 'damaged' ? 'damaged' : 'good';
+      const shouldRestock = condition === 'good' && rl.restock !== false;
 
       taxableTotal = round2(taxableTotal + lineTaxable);
       cgstTotal = round2(cgstTotal + split.cgst);
       sgstTotal = round2(sgstTotal + split.sgst);
       igstTotal = round2(igstTotal + split.igst);
       taxTotal = round2(taxTotal + split.total);
-      if (condition === 'good') {
+      if (shouldRestock) {
         restockedCostReversal = round2(restockedCostReversal + round2(Number(sItem.unit_cost_at_sale) * qty));
       }
-      prepared.push({ sItem, qty, condition, lineTaxable, split, lineTot });
+      prepared.push({ sItem, qty, condition, shouldRestock, lineTaxable, split, lineTot });
     }
 
     const { total: totalAmount, roundOff } = roundSaleTotal(round2(taxableTotal + taxTotal), shop.round_off_enabled);
+    const maxRefundable = round2(Number(sale.grand_total) - Number(sale.returned_total));
+    if (totalAmount > maxRefundable + 0.5) {
+      throw new ConflictError(
+        `Refund amount (Rs.${totalAmount.toFixed(2)}) exceeds remaining refundable invoice value (Rs.${maxRefundable.toFixed(2)}).`,
+        'REFUND_EXCEEDS_SALE'
+      );
+    }
     const cnDate = payload.credit_note_date ? new Date(payload.credit_note_date) : new Date();
     const cnNumber = await nextDocumentNumber(client, 'credit_note', shop.credit_note_prefix || 'CN', cnDate);
 
@@ -198,7 +206,8 @@ async function createSaleReturn(saleId, payload = {}, actor) {
     const creditNote = insCn.rows[0];
 
     await commitReturnItemsAndBalances(client, { creditNote, sale, prepared, totalAmount, payload, actor });
-    return stripFinancialFields(creditNote, actor);
+    const itemsRes = await client.query('SELECT * FROM credit_note_items WHERE credit_note_id = $1', [creditNote.id]);
+    return stripFinancialFields({ ...creditNote, items: itemsRes.rows }, actor);
   });
 }
 
@@ -208,12 +217,12 @@ async function commitReturnItemsAndBalances(client, { creditNote, sale, prepared
     await client.query(
       `INSERT INTO credit_note_items
         (credit_note_id, sale_item_id, variant_id, product_name, variant_name, hsn_code,
-         quantity, restock_condition, unit_cost_at_sale, taxable_amount, gst_rate,
+         quantity, restock_condition, restocked, unit_cost_at_sale, taxable_amount, gst_rate,
          cgst_amount, sgst_amount, igst_amount, tax_amount, line_total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
       [
         creditNote.id, row.sItem.id, row.sItem.variant_id, row.sItem.product_name, row.sItem.variant_name,
-        row.sItem.hsn_code, row.qty, row.condition, row.sItem.unit_cost_at_sale, row.lineTaxable,
+        row.sItem.hsn_code, row.qty, row.condition, row.shouldRestock, row.sItem.unit_cost_at_sale, row.lineTaxable,
         row.sItem.gst_rate, row.split.cgst, row.split.sgst, row.split.igst, row.split.total, row.lineTot,
       ]
     );
@@ -226,8 +235,8 @@ async function commitReturnItemsAndBalances(client, { creditNote, sale, prepared
     const v = vRes.rows[0];
     if (v && v.track_inventory) {
       const prevQty = round3(v.stock_qty);
-      const nextQty = row.condition === 'good' ? round3(prevQty + row.qty) : prevQty;
-      if (row.condition === 'good') {
+      const nextQty = row.shouldRestock ? round3(prevQty + row.qty) : prevQty;
+      if (row.shouldRestock) {
         await client.query('UPDATE product_variants SET stock_qty = $2, updated_at = NOW() WHERE id = $1', [row.sItem.variant_id, nextQty]);
       }
       await client.query(
@@ -236,10 +245,10 @@ async function commitReturnItemsAndBalances(client, { creditNote, sale, prepared
            reference_type, reference_id, reference_number, notes, created_by, created_by_name)
          VALUES ($1,$2,$3,$4,$5,$6,'credit_note',$7,$8,$9,$10,$11)`,
         [
-          row.sItem.variant_id, row.condition === 'good' ? 'sale_return' : 'damage',
-          row.condition === 'good' ? row.qty : 0, prevQty, nextQty, row.sItem.unit_cost_at_sale,
+          row.sItem.variant_id, row.shouldRestock ? 'sale_return' : 'damage',
+          row.shouldRestock ? row.qty : 0, prevQty, nextQty, row.sItem.unit_cost_at_sale,
           creditNote.id, creditNote.credit_note_number,
-          row.condition === 'damaged' ? 'Damaged customer return (quarantined)' : 'Restocked customer return',
+          !row.shouldRestock ? `Non-restocked return (${row.condition})` : 'Restocked customer return',
           actor.id, actor.full_name,
         ]
       );

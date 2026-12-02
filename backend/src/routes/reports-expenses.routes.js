@@ -2,7 +2,7 @@
 
 const express = require('express');
 const { requireAuth, requirePermission } = require('../middleware/auth.middleware');
-const { stripFinancialFields } = require('../config/permissions');
+const { canViewFinancials, stripFinancialFields } = require('../config/permissions');
 const { asyncHandler, sendSuccess, ForbiddenError } = require('../utils/errors');
 const expensesService = require('../services/expenses.service');
 const reportsService = require('../services/reports.service');
@@ -13,6 +13,9 @@ const router = express.Router();
 router.use(requireAuth);
 
 // Expenses
+router.get('/expenses/summary', requirePermission('expenses', 'read'), asyncHandler(async (_req, res) => {
+  return sendSuccess(res, await expensesService.getExpensesSummary());
+}));
 router.get('/expenses/categories', requirePermission('expenses', 'read'), asyncHandler(async (_req, res) => {
   return sendSuccess(res, await expensesService.listExpenseCategories());
 }));
@@ -39,10 +42,10 @@ router.get('/dashboard', requirePermission('dashboard', 'read'), asyncHandler(as
   return sendSuccess(res, stripFinancialFields(data, req.user));
 }));
 
-// Reports & PDF/Excel/JSON Exports
+// Reports & PDF/Excel/CSV/JSON Exports
 router.get('/reports/:reportType/export', requirePermission('reports', 'export'), asyncHandler(async (req, res) => {
   const reportType = req.params.reportType;
-  if (['profit', 'product-category'].includes(reportType) && !req.user.permissions?.financials?.read) {
+  if (['profit', 'product-category'].includes(reportType) && !canViewFinancials(req.user)) {
     throw new ForbiddenError('Financial profit reports require financial access permission.');
   }
   const report = await reportsService.generateReport(reportType, req.query);
@@ -58,6 +61,13 @@ router.get('/reports/:reportType/export', requirePermission('reports', 'export')
   const safeRows = stripFinancialFields(report.rows || [], req.user);
   const safeSummary = stripFinancialFields(report.summary || {}, req.user);
 
+  if (format === 'csv') {
+    const csv = reportExportService.exportReportToCsv(report.columns, safeRows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${reportType}-report.csv"`);
+    return res.send(csv);
+  }
+
   if (format === 'pdf') {
     const pdfBuf = await reportExportService.exportReportToPdf(
       report.title,
@@ -68,7 +78,7 @@ router.get('/reports/:reportType/export', requirePermission('reports', 'export')
       safeSummary
     );
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${reportType}-report.pdf"`);
+    res.setHeader('Content-Disposition', `inline; filename="${reportType}-report.pdf"`);
     return res.send(pdfBuf);
   }
 
@@ -80,7 +90,7 @@ router.get('/reports/:reportType/export', requirePermission('reports', 'export')
 
 router.get('/reports/:reportType', requirePermission('reports', 'read'), asyncHandler(async (req, res) => {
   const reportType = req.params.reportType;
-  if (['profit', 'product-category'].includes(reportType) && !req.user.permissions?.financials?.read) {
+  if (['profit', 'product-category'].includes(reportType) && !canViewFinancials(req.user)) {
     throw new ForbiddenError('Financial profit reports require financial access permission.');
   }
   const report = await reportsService.generateReport(reportType, req.query);

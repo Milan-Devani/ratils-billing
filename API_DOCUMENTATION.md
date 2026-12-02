@@ -66,30 +66,37 @@ Error envelope (never leaking SQL queries, credentials, or stack traces):
 - `GET /api/v1/barcodes/preview?code=...&format=svg|png` | `POST /api/v1/barcodes/labels/pdf` — Code 128 preview & single/bulk printable sticker sheet/roll PDF (`A4`, `50×25mm`, `38×25mm`)
 
 ### C. POS, Sales, Invoices, Payments & Credit Notes
-- `POST /api/v1/sales/preview` — Server-side calculation preview (line totals, discounts, CGST/SGST/IGST, round-off, min-margin / below-cost warnings) without writing to DB
-- `POST /api/v1/sales` — Transactional POS checkout (requires `idempotencyKey`; creates sale, lines, payments, deducts variant stock, logs movements, updates customer balance, triggers async non-blocking WhatsApp receipt if enabled)
-- `GET /api/v1/sales` | `GET /api/v1/sales/:id` — Paginated invoice history with date, customer, payment-status, payment-mode, and search filters
-- `POST /api/v1/sales/:id/payments` — Record subsequent payment against a partially paid / credit invoice
-- `POST /api/v1/sales/:id/cancel` — Cancel invoice (requires Manager/Owner permission or PIN; reverses stock & ledger inside ACID transaction)
-- `POST /api/v1/sales/:id/returns` | `GET /api/v1/credit-notes` | `GET /api/v1/credit-notes/:id` — Create partial/full sales return & sequential credit note with restock vs. damaged-stock routing
-- `GET /api/v1/sales/:id/pdf` | `GET /api/v1/sales/:id/thermal` — Customer-safe A4/A5 GST PDF & 58mm/80mm thermal receipt data/HTML (zero cost/profit fields)
+- `GET /api/v1/payment-methods` — Active shop tender methods (`cash`, `upi`, `card`, `bank_transfer`, `credit`)
+- `POST /api/v1/sales/preview` — Server-authoritative calculation preview (line totals, inclusive/exclusive GST, CGST+SGST vs. IGST, round-off, discount cap & min-margin `requires_approval` / `required_approval_action` flags; strips cost fields for non-financial roles) without writing to DB
+- `POST /api/v1/sales` — Transactional POS checkout (`idempotency_key`, `SELECT ... FOR UPDATE` variant stock lock, `CARD_CREDENTIALS_FORBIDDEN` PAN/CVV rejection, cash `change_returned`, split tenders, partial/credit `balance_due`, immutable `unit_cost_at_sale`, `stock_movements`, `customer_ledger`, and `SALE_COMPLETED` audit log)
+- `GET /api/v1/sales/summary` | `GET /api/v1/sales` | `GET /api/v1/sales/:id` — Live sales KPI summary and paginated invoice history with date, customer, bill-status, payment-status, payment-mode, and search filters
+- `POST /api/v1/sales/:id/payments` — Record subsequent settlement against a partially paid / credit invoice (`idempotency_key`, non-cash `OVERPAYMENT_NOT_ALLOWED` guard, cash `change_due`, and customer receivable update)
+- `POST /api/v1/sales/:id/cancel` — Void/cancel unreturned invoice (requires Manager/Owner permission or PIN `approval_token`; restores stock & customer ledger inside ACID transaction)
+- `POST /api/v1/sales/:id/returns` | `GET /api/v1/credit-notes` | `GET /api/v1/credit-notes/:id` | `GET /api/v1/credit-notes/:id/print` — Partial/full sales return & sequential GST credit note (`EXCEEDS_SOLD_QTY` & `REFUND_EXCEEDS_SALE` guards, explicit `restock_condition` + `restock` boolean confirmation, refund method/reference, and printable A4 Credit Note HTML)
+- `GET /api/v1/sales/:id/pdf` | `GET /api/v1/sales/:id/print` | `GET /api/v1/sales/:id/thermal` — Customer-safe A4/A5 GST PDF, browser-printable A4 HTML, and 58mm/80mm thermal receipt HTML (zero cost/profit leakage)
 
 ### D. Inventory & Stock Movements
-- `GET /api/v1/inventory/summary` — Stock valuation (at historical weighted-average cost & retail value), low-stock count, out-of-stock count, expiring batches
-- `GET /api/v1/inventory/movements` — Paginated immutable `stock_movements` ledger filterable by variant, reason (`sale`, `purchase`, `return`, `cancellation`, `damage`, `adjustment`, `opening`), user, and date range
-- `POST /api/v1/inventory/adjustments` — Record manual stock count adjustment or damaged/expired write-off (transactional)
+- `GET /api/v1/inventory/summary` — Stock valuation (historical weighted-average cost & retail value), category-wise valuation breakdown, low-stock count, out-of-stock count, expiring batches, and reorder alert list
+- `GET /api/v1/inventory/stock` — Paginated current stock by product & variant (`search`, `category_id`, `stock_filter = low|out|healthy`, `sort`)
+- `GET /api/v1/inventory/movements` — Paginated immutable `stock_movements` ledger filterable by variant, `movement_type` (`opening`, `purchase`, `purchase_return`, `sale`, `sale_return`, `sale_cancel`, `damage`, `loss`, `expired`, `adjustment`), search, and date range
+- `GET / POST /api/v1/inventory/adjustments` — List & record transactional stock adjustments (`recount`, `damage`, `loss`, `expired`, `return_restock`, `manual_add`, `manual_deduct`) with required reason, `idempotency_key`, and negative-stock enforcement
 
-### E. Suppliers & Purchases
-- `GET / POST /api/v1/suppliers` | `GET / PUT / PATCH /api/v1/suppliers/:id` | `POST /api/v1/suppliers/:id/payments`
-- `GET / POST /api/v1/purchases` | `GET /api/v1/purchases/:id` — Record supplier purchase bill, update variant stock & weighted-average cost, attach supplier invoice file
-- `POST /api/v1/purchases/:id/returns` — Supplier purchase return / debit note with stock & payable reversal
+### E. Suppliers, Purchase Orders, Stock Receiving & Supplier Payments
+- `GET /api/v1/suppliers/summary` | `GET / POST /api/v1/suppliers` | `GET / PUT /api/v1/suppliers/:id` | `PATCH /api/v1/suppliers/:id/status` — Supplier directory, GSTIN validation, supplied product history (`supplied_products`), purchase history, and chronological account statement (`supplier_ledger`); financial balances stripped for non-financial roles
+- `POST /api/v1/suppliers/:id/payments` — Record supplier payment (`idempotency_key`, overpayment guard, FIFO open-bill allocation; requires `suppliers.write` + `financials.read`)
+- `GET /api/v1/purchases/summary` | `GET / POST /api/v1/purchases` | `GET /api/v1/purchases/:id` — Create Draft/Ordered Purchase Orders (`receive_now: false` — zero stock/payable impact until received) or Direct Confirmed Purchase Bills (`receive_now: true`), preventing duplicate `supplier_invoice_number` per supplier
+- `POST /api/v1/purchases/:id/receive` — Confirm partial or full Goods Receipt Note (`GRN-...`) inside an ACID transaction (`idempotency_key`, remaining-qty guard, weighted-average cost update, `price_history`, `stock_movements`, and supplier payable posting)
+- `POST /api/v1/purchases/:id/payments` — Record partial or full payment against a received purchase bill (`idempotency_key`, `OVERPAYMENT_NOT_ALLOWED` guard; requires `purchases.write` + `financials.read`)
+- `POST /api/v1/purchases/:id/cancel` | `POST /api/v1/purchases/:id/returns` | `GET /api/v1/purchases/:id/print` — Cancel unreceived POs, issue transactional purchase returns/debit notes, and render printable PO / GRN receipts
 
-### F. Customers, Birthdays & WhatsApp Cloud API
-- `GET / POST /api/v1/customers` | `GET / PUT / PATCH /api/v1/customers/:id`
-- `GET /api/v1/customers/:id/history` — Customer invoices, total spend, outstanding balance, and ledger entries
-- `GET /api/v1/customers/birthdays` | `POST /api/v1/customers/birthdays/send-today` — Upcoming/today's birthdays & manual/scheduled birthday greeting dispatch
-- `POST /api/v1/whatsapp/send-invoice/:saleId` | `GET /api/v1/whatsapp/logs` | `POST /api/v1/whatsapp/logs/:id/retry`
-- `GET / POST /api/v1/webhooks/whatsapp` — Meta WhatsApp Cloud API verification & delivery/read status webhook
+### F. Customers, Purchase History, Khata Balances & CSV Import/Export
+- `GET /api/v1/customers/summary` — Live customer KPIs (`total_customers`, `active_customers`, `customers_with_dues`, `total_receivables`, `lifetime_revenue`)
+- `GET / POST /api/v1/customers` | `GET / PUT /api/v1/customers/:id` | `PATCH /api/v1/customers/:id/status` — Paginated, sortable, filterable customer directory (`search`, `status`, `balance_filter`, `customer_type = retail|business`, `sort`), duplicate phone/email/GSTIN detection (`409 DUPLICATE_CUSTOMER`), optional `email`/`date_of_birth`/`address`/`gstin`/`notes`, and status activation/deactivation (with `409 CUSTOMER_INACTIVE` checkout guard; editing customer details never mutates historical `sales` snapshots)
+- `GET /api/v1/customers/:id/history` — Paginated customer purchase history joined directly from `sales`, `sale_items`, and `credit_notes` (`invoice_number`, `sale_date`, `items_summary`, `items[]`, `grand_total`, `paid_amount`, `balance_due`, `returned_total`, `payment_status`, `status`, `credit_notes_count`)
+- `POST /api/v1/customers/:id/payments` — Record customer Khata payment (`idempotency_key`, `OVERPAYMENT_NOT_ALLOWED` guard, FIFO open-invoice allocation, `customer_ledger` entry, and audit log)
+- `POST /api/v1/customers/:id/adjustments` — Authorized manual customer balance adjustment (`debit` | `credit`, required audit `reason`, `idempotency_key`, `customer_ledger` `adjustment` entry, and `CUSTOMER_BALANCE_ADJUSTED` audit log; restricted to Manager/Owner)
+- `GET /api/v1/customers/import-template` | `GET /api/v1/customers/export` | `POST /api/v1/customers/import/preview` | `POST /api/v1/customers/import` — RFC-4180 CSV template & export, non-destructive row-by-row import preview (`valid` / `duplicate` / `invalid`), default strict atomic validation (`400 IMPORT_VALIDATION_FAILED`), and explicit `import_valid_only: true` mode returning structured `rejectedRows[]`
+- `GET /api/v1/customers/birthdays` | `POST /api/v1/customers/birthdays/send-today` | `POST /api/v1/whatsapp/send-invoice/:saleId` | `GET /api/v1/whatsapp/logs` | `POST /api/v1/whatsapp/logs/:id/retry` | `GET / POST /api/v1/webhooks/whatsapp` — Reserved messaging endpoints (no marketing or birthday automation UI introduced in Step 7)
 
 ### G. Expenses, Dashboard, Reports, Staff & Shop Settings
 - `GET / POST /api/v1/expenses` | `PUT / DELETE /api/v1/expenses/:id` | `GET / POST /api/v1/expenses/categories`

@@ -64,6 +64,18 @@ apiClient.interceptors.response.use(
   }
 );
 
+export async function apiRequest(url, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const res = await apiClient.request({
+    url,
+    method,
+    data: options.body,
+    params: options.params,
+    headers: options.headers,
+  });
+  return res.data;
+}
+
 export function createIdempotencyKey(prefix = 'req') {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return `${prefix}:${crypto.randomUUID()}`;

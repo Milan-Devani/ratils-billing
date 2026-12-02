@@ -221,3 +221,138 @@ async function commitGoodsReceipt(client, ctx) {
   return { receipt, purchase: updPur.rows[0] };
 }
 
+
+async function recordPurchasePayment(purchaseId, payload = {}, actor) {
+  const amount = round2(payload.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ValidationError('Payment amount must be greater than zero.');
+  }
+
+  return db.withTransaction(async (client) => {
+    if (payload.idempotency_key) {
+      const dup = await client.query('SELECT * FROM purchase_payments WHERE idempotency_key = $1', [payload.idempotency_key]);
+      if (dup.rows[0]) return { payment: dup.rows[0], idempotentReplay: true };
+    }
+
+    const purRes = await client.query('SELECT * FROM purchases WHERE id = $1 FOR UPDATE', [purchaseId]);
+    const purchase = purRes.rows[0];
+    if (!purchase) throw new NotFoundError('Purchase bill not found.');
+    if (['draft', 'ordered', 'cancelled'].includes(purchase.status)) {
+      throw new ConflictError('Receive goods on this purchase order before recording bill payments.', 'PURCHASE_NOT_RECEIVED');
+    }
+
+    const due = round2(purchase.balance_due);
+    if (amount > due) {
+      throw new ValidationError(
+        `Payment of ₹${amount.toFixed(2)} exceeds purchase outstanding balance of ₹${due.toFixed(2)}.`,
+        'OVERPAYMENT_NOT_ALLOWED'
+      );
+    }
+
+    const supRes = await client.query('SELECT * FROM suppliers WHERE id = $1 FOR UPDATE', [purchase.supplier_id]);
+    const supplier = supRes.rows[0];
+    const paidAt = payload.paid_at ? new Date(payload.paid_at) : new Date();
+
+    const payIns = await client.query(
+      `INSERT INTO purchase_payments (purchase_id, amount, payment_method, reference, notes, paid_at, idempotency_key, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [
+        purchaseId, amount, payload.payment_method || 'cash',
+        String(payload.reference || '').trim(), String(payload.notes || '').trim(),
+        paidAt, payload.idempotency_key || null, actor.id,
+      ]
+    );
+
+    const nextPaid = round2(Number(purchase.paid_amount) + amount);
+    const nextDue = round2(due - amount);
+    const nextStatus = nextDue <= 0 ? 'paid' : 'partial';
+
+    const updPur = await client.query(
+      'UPDATE purchases SET paid_amount = $2, balance_due = $3, payment_status = $4, updated_at = NOW() WHERE id = $1 RETURNING *',
+      [purchaseId, nextPaid, nextDue, nextStatus]
+    );
+
+    const newSupPayable = round2(Number(supplier.payable_balance) - amount);
+    await client.query('UPDATE suppliers SET payable_balance = $2, updated_at = NOW() WHERE id = $1', [supplier.id, newSupPayable]);
+    await client.query(
+      `INSERT INTO supplier_ledger
+        (supplier_id, entry_type, credit_amount, debit_amount, balance_after, payment_method, reference_type, reference_id, reference_number, notes, created_by, created_at)
+       VALUES ($1,'payment_made',0,$2,$3,$4,'purchase',$5,$6,$7,$8,$9)`,
+      [
+        supplier.id, amount, newSupPayable, payload.payment_method || 'cash',
+        purchaseId, purchase.purchase_number,
+        String(payload.notes || `Payment against ${purchase.purchase_number}`).trim(),
+        actor.id, paidAt,
+      ]
+    );
+
+    await writeAuditLog(client, {
+      actorId: actor.id, actorName: actor.full_name, action: 'PURCHASE_PAYMENT_RECORDED',
+      entityType: 'purchase', entityId: purchaseId,
+      summary: `Paid ₹${amount.toFixed(2)} against ${purchase.purchase_number} (${nextStatus}).`,
+    });
+
+    return { payment: payIns.rows[0], purchase: updPur.rows[0], supplier_payable_balance: newSupPayable };
+  });
+}
+
+async function cancelPurchaseOrder(purchaseId, payload = {}, actor) {
+  return db.withTransaction(async (client) => {
+    const purRes = await client.query('SELECT * FROM purchases WHERE id = $1 FOR UPDATE', [purchaseId]);
+    const purchase = purRes.rows[0];
+    if (!purchase) throw new NotFoundError('Purchase order not found.');
+    if (purchase.status === 'cancelled') return purchase;
+    if (!['draft', 'ordered'].includes(purchase.status) || Number(purchase.received_total) > 0) {
+      throw new ConflictError('Received purchases cannot be cancelled directly; issue a Purchase Return instead.', 'CANNOT_CANCEL_RECEIVED');
+    }
+
+    const upd = await client.query(
+      `UPDATE purchases SET status = 'cancelled', notes = CONCAT(notes, $2), updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [purchaseId, payload.reason ? ` [Cancelled: ${String(payload.reason).trim()}]` : '']
+    );
+    await writeAuditLog(client, {
+      actorId: actor.id, actorName: actor.full_name, action: 'PURCHASE_CANCELLED',
+      entityType: 'purchase', entityId: purchaseId, summary: `Cancelled unreceived purchase order ${purchase.purchase_number}.`,
+    });
+    return upd.rows[0];
+  });
+}
+
+
+function renderPurchaseReceiptHtml(p, shop = {}) {
+  const rowsHtml = (p.items || [])
+    .map(
+      (i) => `<tr>
+        <td>${i.product_name} ${i.variant_name ? `(${i.variant_name})` : ''}<br/><small>${i.sku}</small></td>
+        <td style="text-align:right">${Number(i.quantity)}</td>
+        <td style="text-align:right">${Number(i.received_qty)}</td>
+        <td style="text-align:right">₹${Number(i.unit_cost).toFixed(2)}</td>
+        <td style="text-align:right">${Number(i.gst_rate)}%</td>
+        <td style="text-align:right">₹${Number(i.line_total).toFixed(2)}</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<!doctype html><html><head><meta charset="utf-8"/><title>${p.purchase_number}</title>
+  <style>body{font-family:system-ui,sans-serif;padding:24px;color:#14181F}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #E5E2DC;padding:8px;font-size:13px}th{background:#F8F7F4;text-align:left}.hdr{display:flex;justify-content:space-between;border-bottom:2px solid #0F6B4E;padding-bottom:12px}</style>
+  </head><body>
+  <div class="hdr"><div><h2 style="margin:0">${shop.shop_name || 'Retail Store'}</h2><div>${shop.gstin ? `GSTIN: ${shop.gstin}` : ''}</div></div>
+  <div style="text-align:right"><strong>${p.status === 'draft' || p.status === 'ordered' ? 'PURCHASE ORDER' : 'PURCHASE BILL / GRN'}</strong><br/>No: ${p.purchase_number}<br/>Status: ${String(p.status).toUpperCase()}</div></div>
+  <p><strong>Supplier:</strong> ${p.supplier_name} (${p.supplier_phone || ''}) ${p.supplier_gstin ? `• GSTIN: ${p.supplier_gstin}` : ''}<br/>
+  <strong>Supplier Invoice:</strong> ${p.supplier_invoice_number || 'Pending'} • <strong>Date:</strong> ${new Date(p.purchase_date).toLocaleDateString('en-IN')}</p>
+  <table><thead><tr><th>Item</th><th style="text-align:right">Ordered</th><th style="text-align:right">Received</th><th style="text-align:right">Unit Cost</th><th style="text-align:right">GST</th><th style="text-align:right">Total</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+  <div style="margin-top:16px;text-align:right;font-size:14px">
+    <div>Taxable: ₹${Number(p.taxable_amount).toFixed(2)} | GST: ₹${Number(p.tax_amount).toFixed(2)} | Charges: ₹${(Number(p.freight_charges || 0) + Number(p.other_charges || 0)).toFixed(2)}</div>
+    <div style="font-size:18px;font-weight:700;margin-top:4px">Grand Total: ₹${Number(p.grand_total).toFixed(2)}</div>
+    <div>Received Value: ₹${Number(p.received_total || 0).toFixed(2)} | Paid: ₹${Number(p.paid_amount).toFixed(2)} | Balance Due: ₹${Number(p.balance_due).toFixed(2)} (${String(p.payment_status).toUpperCase()})</div>
+  </div></body></html>`;
+}
+
+module.exports = {
+  assertUniqueSupplierInvoice,
+  receivePurchaseItems,
+  recordPurchasePayment,
+  cancelPurchaseOrder,
+  renderPurchaseReceiptHtml,
+};
+

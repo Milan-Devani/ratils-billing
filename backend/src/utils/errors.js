@@ -12,8 +12,14 @@ class AppError extends Error {
 }
 
 class ValidationError extends AppError {
-  constructor(message, details = null) {
-    super(message, 400, 'VALIDATION_ERROR', details);
+  constructor(message, codeOrDetails = null, maybeDetails = null) {
+    const isCustomCode = typeof codeOrDetails === 'string';
+    super(
+      message,
+      400,
+      isCustomCode ? codeOrDetails : 'VALIDATION_ERROR',
+      isCustomCode ? maybeDetails : codeOrDetails
+    );
   }
 }
 

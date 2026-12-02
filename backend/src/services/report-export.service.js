@@ -85,4 +85,17 @@ async function exportReportToPdf(title, shopName, dateLabel, columns = [], rows 
   });
 }
 
-module.exports = { exportReportToExcel, exportReportToPdf };
+function csvEscape(val) {
+  if (val === null || val === undefined) return '';
+  const s = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+function exportReportToCsv(columns = [], rows = []) {
+  const headerLine = columns.map((c) => csvEscape(c.header)).join(',');
+  const dataLines = rows.map((r) => columns.map((c) => csvEscape(r[c.key])).join(','));
+  return [headerLine, ...dataLines].join('\n') + '\n';
+}
+
+module.exports = { exportReportToExcel, exportReportToPdf, exportReportToCsv };

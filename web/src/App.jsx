@@ -16,14 +16,14 @@ import { ModuleFoundationPage } from './pages/ModuleFoundationPage';
 import { StaffPage } from './pages/staff/StaffPage';
 import { ProductsPage } from './pages/catalog/ProductsPage';
 import { CategoriesPage } from './pages/catalog/CategoriesPage';
+import { SuppliersPage } from './pages/procurement/SuppliersPage';
+import { PurchasesPage } from './pages/procurement/PurchasesPage';
+import { InventoryPage } from './pages/procurement/InventoryPage';
+import { PosCheckoutPage } from './pages/pos/PosCheckoutPage';
+import { SalesInvoicesPage } from './pages/pos/SalesInvoicesPage';
+import { CustomersPage } from './pages/customers/CustomersPage';
 
 const MODULE_ROUTES = [
-  ['pos', 'pos', 'sell', 5, 'POS / New Sale', 'Fast barcode checkout, variant picker, split tenders, and thermal receipts.', '/settings/lookups', ''],
-  ['sales', 'sales', 'read', 5, 'Sales and Invoices', 'Invoice history, partial payments, cancellations, and credit notes.', '/sales', 'Recorded Invoices'],
-  ['inventory', 'inventory', 'read', 5, 'Inventory & Stock Ledger', 'Immutable variant stock movements, damaged write-offs, and valuation.', '/inventory/movements', 'Stock Movements'],
-  ['purchases', 'purchases', 'read', 5, 'Purchases', 'Supplier bills, inward stock, weighted-average cost, and returns.', '/purchases', 'Purchase Bills'],
-  ['suppliers', 'suppliers', 'read', 5, 'Suppliers', 'Vendor directory, GSTINs, purchase history, and payable balances.', '/suppliers', 'Active Suppliers'],
-  ['customers', 'customers', 'read', 5, 'Customers & Khata', 'Customer spending history, credit ledger, birthdays, and WhatsApp opt-in.', '/customers', 'Active Customers'],
   ['expenses', 'expenses', 'read', 6, 'Expenses', 'Operating expenses and vouchers included in Net Profit.', '/expenses', 'Recorded Expenses'],
   ['reports', 'reports', 'read', 6, 'Reports & GST Filing', '11 business, historical profit, and GSTR-1/3B reports with PDF & Excel exports.', '/reports/sales?preset=this_month', ''],
   ['settings', 'settings', 'read', 6, 'Shop Settings & Backups', 'Shop profile, GSTIN, templates, margin rules, WhatsApp, and PostgreSQL backups.', '/settings', ''],
@@ -51,9 +51,15 @@ export default function App() {
         <Route path="/app" element={<ProtectedRoute><AppShell /></ProtectedRoute>}>
           <Route index element={<AppIndexRedirect />} />
           <Route path="dashboard" element={<ProtectedRoute moduleName="dashboard" action="read"><DashboardPage /></ProtectedRoute>} />
+          <Route path="pos" element={<ProtectedRoute moduleName="pos" action="sell"><PosCheckoutPage /></ProtectedRoute>} />
+          <Route path="sales" element={<ProtectedRoute moduleName="sales" action="read"><SalesInvoicesPage /></ProtectedRoute>} />
           <Route path="products" element={<ProtectedRoute moduleName="products" action="read"><ProductsPage /></ProtectedRoute>} />
           <Route path="barcodes" element={<ProtectedRoute moduleName="products" action="read"><ProductsPage defaultTab="barcodes" /></ProtectedRoute>} />
           <Route path="categories" element={<ProtectedRoute moduleName="categories" action="read"><CategoriesPage /></ProtectedRoute>} />
+          <Route path="inventory" element={<ProtectedRoute moduleName="inventory" action="read"><InventoryPage /></ProtectedRoute>} />
+          <Route path="purchases" element={<ProtectedRoute moduleName="purchases" action="read"><PurchasesPage /></ProtectedRoute>} />
+          <Route path="suppliers" element={<ProtectedRoute moduleName="suppliers" action="read"><SuppliersPage /></ProtectedRoute>} />
+          <Route path="customers" element={<ProtectedRoute moduleName="customers" action="read"><CustomersPage /></ProtectedRoute>} />
           <Route path="staff" element={<ProtectedRoute moduleName="staff" action="read"><StaffPage /></ProtectedRoute>} />
           <Route path="design-system" element={<DesignSystemPage />} />
           {MODULE_ROUTES.map(([path, mod, act, phase, title, subtitle, url, countLabel]) => (

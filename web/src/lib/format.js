@@ -47,6 +47,10 @@ export function formatDateIN(value, withTime = false) {
   });
 }
 
+export function formatDateTime(value) {
+  return formatDateIN(value, true);
+}
+
 export function computePercentDelta(current, previous) {
   const curr = Number(current) || 0;
   const prev = Number(previous) || 0;

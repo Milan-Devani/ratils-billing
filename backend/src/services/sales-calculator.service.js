@@ -92,27 +92,37 @@ function enforceCartPolicies({
 
   const warnings = [];
   let approvedByUserId = null;
+  let requiredApprovalAction = null;
+  let approvalReason = '';
 
   if (anyPriceOverride && !hasPermission(actor, 'pos', 'price_override')) {
     const ap = assertValidApproval(token, ['price_override'], actor.id);
-    if (enforce && !ap) {
-      throw new ForbiddenError('Unit price override requires Manager PIN approval.', 'MANAGER_APPROVAL_REQUIRED', {
-        requiredAction: 'price_override',
-      });
+    if (!ap) {
+      requiredApprovalAction = 'price_override';
+      approvalReason = 'Unit price override requires Manager PIN approval.';
+      if (enforce) {
+        throw new ForbiddenError(approvalReason, 'MANAGER_APPROVAL_REQUIRED', { requiredAction: 'price_override' });
+      }
+    } else {
+      approvedByUserId = ap.approved_by;
     }
-    if (ap) approvedByUserId = ap.approved_by;
   }
 
   if (effectiveDiscountPct > userMaxDiscount + 1e-6) {
     const ap = assertValidApproval(token, ['discount_override'], actor.id);
-    if (enforce && !ap) {
-      throw new ForbiddenError(
-        `Total discount (${effectiveDiscountPct}%) exceeds your allowed limit (${userMaxDiscount}%). Manager PIN required.`,
-        'MANAGER_APPROVAL_REQUIRED',
-        { requiredAction: 'discount_override', effectiveDiscountPct, allowedMaxPct: userMaxDiscount }
-      );
+    if (!ap) {
+      requiredApprovalAction = requiredApprovalAction || 'discount_override';
+      approvalReason = `Total discount (${effectiveDiscountPct}%) exceeds your allowed limit (${userMaxDiscount}%). Manager PIN required.`;
+      if (enforce) {
+        throw new ForbiddenError(approvalReason, 'MANAGER_APPROVAL_REQUIRED', {
+          requiredAction: 'discount_override',
+          effectiveDiscountPct,
+          allowedMaxPct: userMaxDiscount,
+        });
+      }
+    } else {
+      approvedByUserId = ap.approved_by;
     }
-    if (ap) approvedByUserId = ap.approved_by;
   }
 
   if (belowCostDetected || minMarginViolated) {
@@ -124,16 +134,26 @@ function enforceCartPolicies({
       if (enforce) throw new ForbiddenError(`${label} is blocked by shop policy.`, 'BELOW_COST_BLOCKED');
     } else if (shop.below_cost_policy === 'manager_pin' && !hasPermission(actor, 'pos', 'below_cost_override')) {
       const ap = assertValidApproval(token, ['below_cost_override', 'discount_override'], actor.id);
-      if (enforce && !ap) {
-        throw new ForbiddenError(`${label} requires Manager PIN approval.`, 'MANAGER_APPROVAL_REQUIRED', {
-          requiredAction: 'below_cost_override',
-        });
+      if (!ap) {
+        requiredApprovalAction = requiredApprovalAction || 'below_cost_override';
+        approvalReason = `${label} requires Manager PIN approval.`;
+        if (enforce) {
+          throw new ForbiddenError(approvalReason, 'MANAGER_APPROVAL_REQUIRED', { requiredAction: 'below_cost_override' });
+        }
+      } else {
+        approvedByUserId = ap.approved_by;
       }
-      if (ap) approvedByUserId = ap.approved_by;
     }
   }
 
-  return { warnings, approvedByUserId };
+  return {
+    warnings,
+    approvedByUserId,
+    requiresApproval: Boolean(requiredApprovalAction),
+    requiredApprovalAction,
+    approvalReason,
+    allowedMaxDiscountPct: userMaxDiscount,
+  };
 }
 
 
@@ -225,7 +245,7 @@ function evaluatePosCart({
   const effectiveDiscountPct = grossBeforeDiscount > 0 ? round2((totalDiscount / grossBeforeDiscount) * 100) : 0;
   const { total: grandTotal, roundOff } = roundSaleTotal(round2(taxableTotal + taxTotal), shop.round_off_enabled);
 
-  const { warnings, approvedByUserId } = enforceCartPolicies({
+  const policyResult = enforceCartPolicies({
     shop, actor, anyPriceOverride, effectiveDiscountPct, belowCostDetected,
     minMarginViolated, token: payload.approval_token || null, enforce: enforceStockAndApprovals,
   });
@@ -235,7 +255,14 @@ function evaluatePosCart({
     invoiceDiscountType: invDiscType, invoiceDiscountInput: invDiscInput, invoiceDiscountAmount,
     totalDiscount, effectiveDiscountPct, taxableTotal, cgstTotal, sgstTotal, igstTotal,
     taxTotal, roundOff, grandTotal, historicalCostTotal, belowCostDetected,
-    warnings, anyPriceOverride, approvedByUserId, lines: finalLines,
+    warnings: policyResult.warnings,
+    requires_approval: policyResult.requiresApproval,
+    required_approval_action: policyResult.requiredApprovalAction,
+    approval_reason: policyResult.approvalReason,
+    allowed_max_discount_pct: policyResult.allowedMaxDiscountPct,
+    anyPriceOverride,
+    approvedByUserId: policyResult.approvedByUserId,
+    lines: finalLines,
   };
 }
 

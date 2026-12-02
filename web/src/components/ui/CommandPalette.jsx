@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
-import { Search, ArrowRight, UserPlus, Shield, FileClock, UserCog, PackagePlus, Barcode, Layers } from 'lucide-react';
+import { Search, ArrowRight, UserPlus, Shield, FileClock, UserCog, PackagePlus, Barcode, Layers, Truck, AlertTriangle, History } from 'lucide-react';
 import { Modal } from './Modal';
 import { Input } from './Input';
 import { setCommandPaletteOpen, setAccountModalOpen } from '../../store/uiSlice';
@@ -29,8 +29,29 @@ export function CommandPalette() {
     const extra = [
       { key: 'my-profile', label: 'My Profile & Change Password', icon: UserCog, onRun: () => dispatch(setAccountModalOpen(true)), aliases: ['account', 'password', 'pin', 'profile'] },
     ];
+    if (hasUserPermission(user, 'pos', 'sell')) {
+      extra.push({ key: 'new-pos-sale', label: 'New Sale / Counter Billing', path: '/app/pos', icon: Barcode, aliases: ['create invoice', 'new bill', 'pos checkout', 'scan item'] });
+    }
+    if (hasUserPermission(user, 'sales', 'read')) {
+      extra.push({ key: 'sales-returns-tab', label: 'Sales Returns & Credit Notes', path: '/app/sales?tab=returns', icon: History, aliases: ['credit note', 'refund', 'return item', 'cancel invoice'] });
+    }
+    if (hasUserPermission(user, 'customers', 'write')) {
+      extra.push(
+        { key: 'add-customer', label: 'Add Customer', path: '/app/customers?action=new-customer', icon: UserPlus, aliases: ['new customer', 'create buyer', 'add khata customer', 'gst customer'] },
+        { key: 'import-customers-csv', label: 'Import Customers CSV', path: '/app/customers?action=csv-import', icon: Layers, aliases: ['csv import customers', 'bulk upload customers'] }
+      );
+    }
     if (hasUserPermission(user, 'products', 'write')) {
       extra.push({ key: 'add-product', label: 'Add New Product', path: '/app/products?action=new-product', icon: PackagePlus, aliases: ['create product', 'new item', 'add sku'] });
+    }
+    if (hasUserPermission(user, 'purchases', 'write')) {
+      extra.push({ key: 'new-purchase', label: 'New Purchase Order / Bill', path: '/app/purchases?action=new-po', icon: Truck, aliases: ['create purchase', 'new po', 'inward stock', 'receive stock'] });
+    }
+    if (hasUserPermission(user, 'inventory', 'read')) {
+      extra.push(
+        { key: 'stock-movements', label: 'Stock Movement History', path: '/app/inventory?tab=movements', icon: History, aliases: ['stock ledger', 'grn history', 'adjustments'] },
+        { key: 'low-stock-report', label: 'Low-Stock & Reorder Report', path: '/app/inventory?tab=low-stock', icon: AlertTriangle, aliases: ['out of stock', 'reorder alert', 'minimum stock'] }
+      );
     }
     if (hasUserPermission(user, 'products', 'read')) {
       extra.push(

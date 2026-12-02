@@ -24,6 +24,37 @@ async function saveExpenseCategory(payload = {}) {
   return res.rows[0];
 }
 
+async function getExpensesSummary() {
+  const istNow = new Date(Date.now() + 330 * 60 * 1000);
+  const todayStr = istNow.toISOString().slice(0, 10);
+  const monthStartStr = `${todayStr.slice(0, 7)}-01`;
+
+  const [kpiRes, catRes] = await Promise.all([
+    db.query(
+      `SELECT
+         COUNT(*)::int AS total_vouchers,
+         COALESCE(SUM(amount) FILTER (WHERE expense_date = $1::date), 0)::numeric(14,2) AS today_total,
+         COALESCE(SUM(amount) FILTER (WHERE expense_date >= $2::date), 0)::numeric(14,2) AS this_month_total,
+         COALESCE(SUM(amount), 0)::numeric(14,2) AS all_time_total
+       FROM expenses`,
+      [todayStr, monthStartStr]
+    ),
+    db.query(
+      `SELECT category_name, COUNT(*)::int AS count, COALESCE(SUM(amount), 0)::numeric(14,2) AS total_amount
+       FROM expenses
+       WHERE expense_date >= $1::date
+       GROUP BY category_name
+       ORDER BY total_amount DESC`,
+      [monthStartStr]
+    ),
+  ]);
+
+  return {
+    ...kpiRes.rows[0],
+    by_category: catRes.rows,
+  };
+}
+
 async function listExpenses(filters = {}) {
   const page = Math.max(1, parseInt(filters.page, 10) || 1);
   const limit = Math.min(200, Math.max(1, parseInt(filters.limit, 10) || 50));
@@ -93,7 +124,7 @@ async function saveExpense(id, payload = {}, actor) {
         [
           expNumber, categoryId, categoryName, title, amount, payload.payment_method || 'cash',
           String(payload.recipient_name || '').trim(), String(payload.reference_number || '').trim(),
-          payload.expense_date || new Date().toISOString().slice(0, 10),
+          payload.expense_date || new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10),
           String(payload.attachment_url || '').trim(), String(payload.notes || '').trim(),
           actor.id, actor.full_name,
         ]
@@ -115,11 +146,16 @@ async function saveExpense(id, payload = {}, actor) {
       [
         id, categoryId, categoryName, title, amount, payload.payment_method || 'cash',
         String(payload.recipient_name || '').trim(), String(payload.reference_number || '').trim(),
-        payload.expense_date || new Date().toISOString().slice(0, 10),
+        payload.expense_date || new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10),
         String(payload.attachment_url || '').trim(), String(payload.notes || '').trim(),
       ]
     );
     if (!upd.rows[0]) throw new NotFoundError('Expense not found.');
+    await writeAuditLog(client, {
+      actorId: actor.id, actorName: actor.full_name, action: 'EXPENSE_UPDATED',
+      entityType: 'expense', entityId: id,
+      summary: `Updated expense ${upd.rows[0].expense_number} (${title}) to Rs.${amount.toFixed(2)}.`,
+    });
     return upd.rows[0];
   });
 }
@@ -137,6 +173,7 @@ async function deleteExpense(id, actor) {
 module.exports = {
   listExpenseCategories,
   saveExpenseCategory,
+  getExpensesSummary,
   listExpenses,
   saveExpense,
   deleteExpense,

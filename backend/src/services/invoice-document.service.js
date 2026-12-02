@@ -151,5 +151,57 @@ ${Number(sale.balance_due) > 0 ? `<tr><td>Balance Due</td><td align="right">Rs.$
 </table><div class="hr"></div><div class="c">${escapeHtml(tpl.footerText || 'Thank you!')}</div></body></html>`;
 }
 
-module.exports = { generateSaleInvoicePdf, buildThermalReceiptHtml };
+function buildA4InvoiceHtml(sale, shop) {
+  const tpl = shop.invoice_template_config || {};
+  const addr = [shop.address_line1, shop.address_line2, shop.city, shop.state, shop.pincode].filter(Boolean).join(', ');
+  const rowsHtml = (sale.items || [])
+    .map((it, idx) => {
+      const label = it.variant_name && it.variant_name !== 'Default' ? `${it.product_name} (${it.variant_name})` : it.product_name;
+      return `<tr><td>${idx + 1}</td><td><b>${escapeHtml(label)}</b>${it.sku ? `<div style="font-size:10px;color:#64748b;">SKU: ${escapeHtml(it.sku)}</div>` : ''}</td><td>${escapeHtml(it.hsn_code || '-')}</td><td align="right">${Number(it.quantity)} ${escapeHtml(it.unit_code || '')}</td><td align="right">${Number(it.unit_price).toFixed(2)}</td><td align="right">${Number(it.line_discount_amount || 0).toFixed(2)}</td><td align="right">${Number(it.gst_rate || 0)}%</td><td align="right"><b>${Number(it.line_total).toFixed(2)}</b></td></tr>`;
+    })
+    .join('');
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(sale.invoice_number)}</title>
+<style>@page{size:A4;margin:12mm;}body{font-family:'Segoe UI',Arial,sans-serif;color:#14181f;margin:0;padding:16px;font-size:12px;}.hdr{display:flex;justify-content:space-between;border-bottom:2px solid #0f6b4e;padding-bottom:12px;margin-bottom:14px;}.title{font-size:20px;font-weight:700;color:#0f6b4e;margin:0 0 4px;}table{width:100%;border-collapse:collapse;margin-top:10px;}th{background:#0f6b4e;color:#fff;padding:7px 8px;font-size:11px;text-align:left;}td{padding:7px 8px;border-bottom:1px solid #e2e8f0;font-size:11.5px;}.sum{width:280px;margin-left:auto;margin-top:14px;}.sum td{border:none;padding:4px 6px;}.grand{font-size:14px;font-weight:700;border-top:2px solid #0f6b4e !important;color:#0f6b4e;}@media print{.no-print{display:none;}}</style></head><body>
+<div class="no-print" style="margin-bottom:12px;text-align:right;"><button onclick="window.print()" style="background:#0f6b4e;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-weight:600;">Print A4 Invoice</button></div>
+<div class="hdr">
+  <div><div class="title">${escapeHtml(shop.legal_name || shop.shop_name || 'Retail Store')}</div><div>${escapeHtml(addr)}</div>${shop.phone ? `<div>Phone: ${escapeHtml(shop.phone)}</div>` : ''}${shop.gst_enabled && shop.gstin ? `<div><b>GSTIN: ${escapeHtml(shop.gstin)}</b></div>` : ''}</div>
+  <div style="text-align:right;"><div style="font-size:15px;font-weight:700;">${shop.gst_enabled ? 'TAX INVOICE' : 'RETAIL INVOICE'}</div><div><b>Invoice No:</b> ${escapeHtml(sale.invoice_number)}</div><div><b>Date:</b> ${escapeHtml(new Date(sale.sale_date).toLocaleString('en-IN'))}</div><div><b>Status:</b> ${escapeHtml(String(sale.payment_status || '').toUpperCase())}</div></div>
+</div>
+<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px 12px;margin-bottom:10px;">
+  <b>Bill To:</b> ${escapeHtml(sale.customer_company_name || sale.customer_name || 'Walk-in Customer')}${sale.customer_phone ? ` &bull; Phone: ${escapeHtml(sale.customer_phone)}` : ''}${sale.customer_gstin ? ` &bull; Buyer GSTIN: <b>${escapeHtml(sale.customer_gstin)}</b>` : ''}${sale.place_of_supply ? ` &bull; Place of Supply: ${escapeHtml(sale.place_of_supply)}` : ''}
+</div>
+<table><thead><tr><th>#</th><th>Item / Variant</th><th>HSN</th><th style="text-align:right;">Qty</th><th style="text-align:right;">Rate</th><th style="text-align:right;">Disc</th><th style="text-align:right;">GST%</th><th style="text-align:right;">Total</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+<table class="sum"><tbody>
+  <tr><td>Taxable Value</td><td align="right">Rs. ${Number(sale.taxable_amount).toFixed(2)}</td></tr>
+  ${Number(sale.total_discount) > 0 ? `<tr><td>Total Discount</td><td align="right">-Rs. ${Number(sale.total_discount).toFixed(2)}</td></tr>` : ''}
+  ${sale.is_inter_state ? `<tr><td>IGST</td><td align="right">Rs. ${Number(sale.igst_amount).toFixed(2)}</td></tr>` : `<tr><td>CGST</td><td align="right">Rs. ${Number(sale.cgst_amount).toFixed(2)}</td></tr><tr><td>SGST</td><td align="right">Rs. ${Number(sale.sgst_amount).toFixed(2)}</td></tr>`}
+  ${Number(sale.round_off) !== 0 ? `<tr><td>Round Off</td><td align="right">Rs. ${Number(sale.round_off).toFixed(2)}</td></tr>` : ''}
+  <tr class="grand"><td>Grand Total</td><td align="right">Rs. ${Number(sale.grand_total).toFixed(2)}</td></tr>
+  <tr><td>Amount Paid (${escapeHtml(sale.primary_payment_method)})</td><td align="right">Rs. ${Number(sale.paid_amount).toFixed(2)}</td></tr>
+  ${Number(sale.change_returned) > 0 ? `<tr><td>Cash Change</td><td align="right">Rs. ${Number(sale.change_returned).toFixed(2)}</td></tr>` : ''}
+  ${Number(sale.balance_due) > 0 ? `<tr><td><b>Balance Due</b></td><td align="right"><b>Rs. ${Number(sale.balance_due).toFixed(2)}</b></td></tr>` : ''}
+</tbody></table>
+<div style="margin-top:20px;font-size:11px;color:#525866;border-top:1px solid #e2e8f0;padding-top:8px;">${escapeHtml(tpl.footerText || 'Thank you for shopping with us!')}</div>
+</body></html>`;
+}
+
+function buildCreditNoteHtml(cn, shop) {
+  const rowsHtml = (cn.items || [])
+    .map((it, idx) => `<tr><td>${idx + 1}</td><td>${escapeHtml(it.product_name)}${it.variant_name && it.variant_name !== 'Default' ? ` (${escapeHtml(it.variant_name)})` : ''}</td><td>${escapeHtml(it.hsn_code || '-')}</td><td align="right">${Number(it.quantity)}</td><td>${escapeHtml(it.restock_condition)} (${it.restocked ? 'Restocked' : 'Quarantined'})</td><td align="right">Rs. ${Number(it.taxable_amount).toFixed(2)}</td><td align="right">Rs. ${Number(it.tax_amount).toFixed(2)}</td><td align="right"><b>Rs. ${Number(it.line_total).toFixed(2)}</b></td></tr>`)
+    .join('');
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(cn.credit_note_number)}</title>
+<style>@page{size:A4;margin:12mm;}body{font-family:'Segoe UI',Arial,sans-serif;color:#14181f;padding:16px;font-size:12px;}table{width:100%;border-collapse:collapse;margin-top:12px;}th{background:#7c2d12;color:#fff;padding:7px 8px;text-align:left;font-size:11px;}td{padding:7px 8px;border-bottom:1px solid #e2e8f0;}@media print{.no-print{display:none;}}</style></head><body>
+<div class="no-print" style="text-align:right;margin-bottom:10px;"><button onclick="window.print()" style="background:#7c2d12;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Print Credit Note</button></div>
+<div style="display:flex;justify-content:space-between;border-bottom:2px solid #7c2d12;padding-bottom:10px;">
+  <div><b style="font-size:18px;color:#7c2d12;">${escapeHtml(shop.shop_name)}</b>${shop.gstin ? `<div>GSTIN: ${escapeHtml(shop.gstin)}</div>` : ''}</div>
+  <div style="text-align:right;"><b style="font-size:15px;">GST CREDIT NOTE</b><div>No: <b>${escapeHtml(cn.credit_note_number)}</b></div><div>Against Invoice: ${escapeHtml(cn.original_invoice_number)}</div><div>Date: ${escapeHtml(new Date(cn.credit_note_date).toLocaleString('en-IN'))}</div></div>
+</div>
+<div style="margin-top:10px;"><b>Customer:</b> ${escapeHtml(cn.customer_name || 'Walk-in Customer')} &bull; <b>Refund Mode:</b> ${escapeHtml(cn.refund_method)} ${cn.refund_reference ? `(${escapeHtml(cn.refund_reference)})` : ''} &bull; <b>Reason:</b> ${escapeHtml(cn.reason || '-')}</div>
+<table><thead><tr><th>#</th><th>Item</th><th>HSN</th><th style="text-align:right;">Qty</th><th>Condition</th><th style="text-align:right;">Taxable</th><th style="text-align:right;">GST</th><th style="text-align:right;">Total</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+<div style="text-align:right;margin-top:14px;font-size:14px;"><b>Total Refund / Credit Value: Rs. ${Number(cn.total_amount).toFixed(2)}</b></div>
+</body></html>`;
+}
+
+module.exports = { generateSaleInvoicePdf, buildThermalReceiptHtml, buildA4InvoiceHtml, buildCreditNoteHtml };
 

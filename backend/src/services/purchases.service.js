@@ -6,6 +6,13 @@ const { isInterStateSupply, splitGstAmount } = require('../domain/gst');
 const { round2, round3, roundSaleTotal } = require('../domain/tax-engine');
 const { writeAuditLog } = require('../utils/audit');
 const { ValidationError, NotFoundError, ConflictError } = require('../utils/errors');
+const {
+  assertUniqueSupplierInvoice,
+  receivePurchaseItems,
+  recordPurchasePayment,
+  cancelPurchaseOrder,
+  renderPurchaseReceiptHtml,
+} = require('./purchase-receiving.service');
 
 /**
  * Documented Weighted-Average Historical Cost Formula:
@@ -121,6 +128,20 @@ async function createPurchase(payload = {}, actor) {
     const supplier = supRes.rows[0];
     if (!supplier) throw new NotFoundError('Supplier not found.');
 
+    const cleanSupInv = String(payload.supplier_invoice_number || '').trim();
+    if (cleanSupInv) {
+      await assertUniqueSupplierInvoice(client, supplier.id, cleanSupInv, null);
+    }
+
+    const headerDisc = round2(payload.discount_amount || 0);
+    if (headerDisc < 0) throw new ValidationError('Purchase discount cannot be negative.');
+    const freight = round2(payload.freight_charges || 0);
+    const otherCharges = round2(payload.other_charges || 0);
+    if (freight < 0 || otherCharges < 0) throw new ValidationError('Charges cannot be negative.');
+
+    const receiveNow = payload.receive_now !== false && !['draft', 'ordered'].includes(payload.status);
+    const initialStatus = receiveNow ? 'received' : payload.status === 'draft' ? 'draft' : 'ordered';
+
     const sortedIds = [...new Set(rawItems.map((i) => i.variant_id))].sort();
     const varRes = await client.query(
       `SELECT v.*, p.name AS product_name, p.hsn_code AS prod_hsn, p.gst_rate AS prod_gst, p.track_inventory
@@ -168,32 +189,52 @@ async function createPurchase(payload = {}, actor) {
       };
     });
 
-    const freight = round2(payload.freight_charges || 0);
-    const { total: grandTotal, roundOff } = roundSaleTotal(round2(totalTaxable + totalTax + freight), shop.round_off_enabled);
-    const paidAmount = round2(Math.min(grandTotal, Math.max(0, Number(payload.paid_amount ?? 0))));
-    const balanceDue = round2(grandTotal - paidAmount);
-    const paymentStatus = balanceDue <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid';
+    const adjTaxable = round2(Math.max(0, totalTaxable - headerDisc));
+    const totalDiscountOut = round2(totalDiscount + headerDisc);
+    const { total: grandTotal, roundOff } = roundSaleTotal(
+      round2(adjTaxable + totalTax + freight + otherCharges),
+      shop.round_off_enabled
+    );
+
+    const rawPaidInput = Number(payload.paid_amount ?? 0);
+    if (!Number.isFinite(rawPaidInput) || rawPaidInput < 0) {
+      throw new ValidationError('Paid amount cannot be negative.');
+    }
+    if (receiveNow && rawPaidInput > grandTotal) {
+      throw new ValidationError(
+        `Initial payment of ₹${rawPaidInput.toFixed(2)} exceeds purchase grand total of ₹${grandTotal.toFixed(2)}.`,
+        'OVERPAYMENT_NOT_ALLOWED'
+      );
+    }
+
+    const paidAmount = receiveNow ? round2(rawPaidInput) : 0;
+    const receivedTotal = receiveNow ? grandTotal : 0;
+    const balanceDue = receiveNow ? round2(grandTotal - paidAmount) : 0;
+    const paymentStatus = !receiveNow ? 'unpaid' : balanceDue <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid';
 
     const insPur = await client.query(
       `INSERT INTO purchases
         (purchase_number, supplier_id, supplier_invoice_number, supplier_invoice_date, purchase_date,
          place_of_supply, is_inter_state, itc_eligible, subtotal, discount_amount, taxable_amount,
-         cgst_amount, sgst_amount, igst_amount, tax_amount, freight_charges, round_off,
-         grand_total, paid_amount, balance_due, payment_status, attachment_url, notes, idempotency_key, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25) RETURNING *`,
+         cgst_amount, sgst_amount, igst_amount, tax_amount, freight_charges, other_charges, round_off,
+         grand_total, received_total, paid_amount, balance_due, payment_status, status,
+         attachment_url, notes, idempotency_key, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28) RETURNING *`,
       [
-        purchaseNumber, supplier.id, String(payload.supplier_invoice_number || '').trim(),
+        purchaseNumber, supplier.id, cleanSupInv,
         payload.supplier_invoice_date || null, purchaseDate, supplier.state || shop.state,
         interState, payload.itc_eligible !== false && supplier.gst_type === 'regular',
-        subtotal, totalDiscount, totalTaxable, totalCgst, totalSgst, totalIgst, totalTax,
-        freight, roundOff, grandTotal, paidAmount, balanceDue, paymentStatus,
+        subtotal, totalDiscountOut, adjTaxable, totalCgst, totalSgst, totalIgst, totalTax,
+        freight, otherCharges, roundOff, grandTotal, receivedTotal, paidAmount, balanceDue, paymentStatus, initialStatus,
         String(payload.attachment_url || '').trim(), String(payload.notes || '').trim(),
         payload.idempotency_key || null, actor.id,
       ]
     );
     const purchase = insPur.rows[0];
 
-    await commitPurchaseLinesAndLedger(client, { purchase, preparedLines, supplier, paidAmount, balanceDue, grandTotal, payload, actor });
+    await commitPurchaseLinesAndLedger(client, {
+      purchase, preparedLines, supplier, paidAmount, balanceDue, grandTotal, receiveNow, payload, actor,
+    });
     return purchase;
   });
 }
@@ -201,21 +242,42 @@ async function createPurchase(payload = {}, actor) {
 
 async function commitPurchaseLinesAndLedger(
   client,
-  { purchase, preparedLines, supplier, paidAmount, balanceDue, grandTotal, payload, actor }
+  { purchase, preparedLines, supplier, paidAmount, balanceDue, grandTotal, receiveNow = true, payload, actor }
 ) {
+  let grnReceipt = null;
+  if (receiveNow) {
+    const grnNumber = await nextDocumentNumber(client, 'grn', 'GRN');
+    const grnRes = await client.query(
+      `INSERT INTO purchase_receipts
+        (receipt_number, purchase_id, supplier_invoice_number, received_value, notes, received_by, received_by_name)
+       VALUES ($1,$2,$3,$4,'Direct purchase bill receipt',$5,$6) RETURNING *`,
+      [grnNumber, purchase.id, purchase.supplier_invoice_number || '', grandTotal, actor.id, actor.full_name]
+    );
+    grnReceipt = grnRes.rows[0];
+  }
+
   for (const line of preparedLines) {
-    await client.query(
+    const initRecQty = receiveNow ? line.qty : 0;
+    const insItem = await client.query(
       `INSERT INTO purchase_items
         (purchase_id, product_id, variant_id, product_name, variant_name, sku, hsn_code,
-         quantity, unit_cost, discount_amount, taxable_amount, gst_rate, cgst_amount,
+         quantity, received_qty, unit_cost, discount_amount, taxable_amount, gst_rate, cgst_amount,
          sgst_amount, igst_amount, tax_amount, line_total, new_mrp, new_selling_price, batch_number, expiry_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) RETURNING id`,
       [
         purchase.id, line.v.product_id, line.v.id, line.v.product_name, line.v.variant_name,
-        line.v.sku, line.hsnCode, line.qty, line.unitCost, line.disc, line.taxable,
+        line.v.sku, line.hsnCode, line.qty, initRecQty, line.unitCost, line.disc, line.taxable,
         line.gstRate, line.split.cgst, line.split.sgst, line.split.igst, line.split.total,
         line.lineTotal, line.newMrp, line.newSellingPrice, line.batchNumber, line.expiryDate,
       ]
+    );
+
+    if (!receiveNow) continue;
+
+    await client.query(
+      `INSERT INTO purchase_receipt_items (receipt_id, purchase_item_id, variant_id, received_qty, unit_cost, line_value)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [grnReceipt.id, insItem.rows[0].id, line.v.id, line.qty, line.unitCost, line.lineTotal]
     );
 
     const oldQty = round3(line.v.stock_qty);
@@ -254,11 +316,20 @@ async function commitPurchaseLinesAndLedger(
     line.v.weighted_avg_cost = newAvgCost;
   }
 
+  if (!receiveNow) {
+    await writeAuditLog(client, {
+      actorId: actor.id, actorName: actor.full_name, action: 'PURCHASE_ORDER_CREATED',
+      entityType: 'purchase', entityId: purchase.id,
+      summary: `Created purchase order ${purchase.purchase_number} (${purchase.status}) for "${supplier.name}" — stock pending receipt.`,
+    });
+    return;
+  }
+
   if (paidAmount > 0) {
     await client.query(
-      `INSERT INTO purchase_payments (purchase_id, amount, payment_method, reference, created_by)
-       VALUES ($1,$2,$3,$4,$5)`,
-      [purchase.id, paidAmount, payload.payment_method || 'cash', String(payload.payment_reference || '').trim(), actor.id]
+      `INSERT INTO purchase_payments (purchase_id, amount, payment_method, reference, notes, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [purchase.id, paidAmount, payload.payment_method || 'cash', String(payload.payment_reference || '').trim(), String(payload.payment_notes || '').trim(), actor.id]
     );
   }
 
@@ -280,7 +351,7 @@ async function commitPurchaseLinesAndLedger(
   await writeAuditLog(client, {
     actorId: actor.id, actorName: actor.full_name, action: 'PURCHASE_CREATED',
     entityType: 'purchase', entityId: purchase.id,
-    summary: `Recorded purchase ${purchase.purchase_number} from "${supplier.name}" for Rs.${grandTotal.toFixed(2)}.`,
+    summary: `Recorded purchase ${purchase.purchase_number} from "${supplier.name}" for ₹${grandTotal.toFixed(2)}.`,
   });
 }
 
@@ -310,9 +381,10 @@ async function createPurchaseReturn(purchaseId, payload = {}, actor) {
       const pItem = pItemMap.get(rLine.purchase_item_id);
       if (!pItem) throw new NotFoundError('Purchase line item not found.');
       const qty = round3(rLine.quantity);
-      const maxReturnable = round3(Number(pItem.quantity) - Number(pItem.returned_qty));
+      const receivedSoFar = round3(Number(pItem.received_qty ?? pItem.quantity));
+      const maxReturnable = round3(receivedSoFar - Number(pItem.returned_qty));
       if (qty <= 0 || qty > maxReturnable) {
-        throw new ConflictError(`Return quantity (${qty}) exceeds returnable quantity (${maxReturnable}) for ${pItem.product_name}.`, 'EXCEEDS_PURCHASED_QTY');
+        throw new ConflictError(`Return quantity (${qty}) exceeds returnable received quantity (${maxReturnable}) for ${pItem.product_name}.`, 'EXCEEDS_PURCHASED_QTY');
       }
       const ratio = qty / Number(pItem.quantity);
       const lineSub = round2(Number(pItem.taxable_amount) * ratio);
@@ -344,9 +416,15 @@ async function createPurchaseReturn(purchaseId, payload = {}, actor) {
       );
       await client.query('UPDATE purchase_items SET returned_qty = returned_qty + $2 WHERE id = $1', [row.pItem.id, row.qty]);
 
-      const vRes = await client.query('SELECT stock_qty FROM product_variants WHERE id = $1 FOR UPDATE', [row.pItem.variant_id]);
+      const vRes = await client.query(
+        'SELECT v.stock_qty, p.allow_negative_stock FROM product_variants v JOIN products p ON p.id = v.product_id WHERE v.id = $1 FOR UPDATE OF v',
+        [row.pItem.variant_id]
+      );
       const prevQty = round3(vRes.rows[0]?.stock_qty || 0);
       const newQty = round3(prevQty - row.qty);
+      if (newQty < 0 && !vRes.rows[0]?.allow_negative_stock && !shop.allow_negative_stock_global) {
+        throw new ConflictError(`Insufficient current stock (${prevQty}) to return ${row.qty} units.`, 'NEGATIVE_STOCK_BLOCKED');
+      }
       await client.query('UPDATE product_variants SET stock_qty = $2, updated_at = NOW() WHERE id = $1', [row.pItem.variant_id, newQty]);
       await client.query(
         `INSERT INTO stock_movements
@@ -356,6 +434,18 @@ async function createPurchaseReturn(purchaseId, payload = {}, actor) {
         [row.pItem.variant_id, -row.qty, prevQty, newQty, row.pItem.unit_cost, pReturn.id, returnNumber, String(payload.reason || 'Supplier return'), actor.id, actor.full_name]
       );
     }
+
+    const nextBillDue = round2(Math.max(0, Number(purchase.balance_due) - totalAmount));
+    const remCheck = await client.query(
+      `SELECT COUNT(*)::int AS rem FROM purchase_items WHERE purchase_id = $1 AND (received_qty - returned_qty) > 0`,
+      [purchaseId]
+    );
+    const nextPurStatus = Number(remCheck.rows[0]?.rem) === 0 ? 'returned' : purchase.status;
+    const nextPayStatus = nextBillDue <= 0 ? 'paid' : Number(purchase.paid_amount) > 0 ? 'partial' : 'unpaid';
+    await client.query(
+      'UPDATE purchases SET balance_due = $2, payment_status = $3, status = $4, updated_at = NOW() WHERE id = $1',
+      [purchaseId, nextBillDue, nextPayStatus, nextPurStatus]
+    );
 
     const newPayable = round2(Number(supplier.payable_balance) - totalAmount);
     await client.query('UPDATE suppliers SET payable_balance = $2, updated_at = NOW() WHERE id = $1', [supplier.id, newPayable]);
@@ -370,11 +460,29 @@ async function createPurchaseReturn(purchaseId, payload = {}, actor) {
   });
 }
 
+async function getPurchasesSummary() {
+  const res = await db.query(
+    `SELECT
+       COUNT(*)::int AS total_records,
+       COUNT(*) FILTER (WHERE status IN ('draft', 'ordered', 'partially_received'))::int AS open_orders_count,
+       COUNT(*) FILTER (WHERE status IN ('received', 'partially_received') AND balance_due > 0)::int AS unpaid_bills_count,
+       COALESCE(SUM(received_total) FILTER (WHERE status NOT IN ('draft', 'ordered', 'cancelled')), 0)::numeric(14,2) AS total_received_value,
+       COALESCE(SUM(balance_due) FILTER (WHERE status NOT IN ('draft', 'ordered', 'cancelled')), 0)::numeric(14,2) AS total_balance_due
+     FROM purchases`
+  );
+  return res.rows[0] || {};
+}
+
 module.exports = {
   computeWeightedAverageCost,
+  getPurchasesSummary,
   listPurchases,
   getPurchaseById,
   createPurchase,
+  receivePurchaseItems,
+  recordPurchasePayment,
+  cancelPurchaseOrder,
+  renderPurchaseReceiptHtml,
   createPurchaseReturn,
 };
 

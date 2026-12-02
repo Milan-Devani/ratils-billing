@@ -11,12 +11,30 @@ const invoiceDocService = require('../services/invoice-document.service');
 const router = express.Router();
 router.use(requireAuth);
 
+router.get(
+  '/payment-methods',
+  requirePermission('pos', 'sell'),
+  asyncHandler(async (_req, res) => {
+    const methods = await salesService.listActivePaymentMethods();
+    return sendSuccess(res, methods, 'Active payment methods retrieved.');
+  })
+);
+
 router.post(
   '/sales/preview',
   requirePermission('pos', 'sell'),
   asyncHandler(async (req, res) => {
     const preview = await salesService.previewPosSale(req.body, req.user);
     return sendSuccess(res, preview, 'Bill preview calculated.');
+  })
+);
+
+router.get(
+  '/sales/summary',
+  requirePermission('sales', 'read'),
+  asyncHandler(async (req, res) => {
+    const summary = await salesService.getSalesSummary(req.query, req.user);
+    return sendSuccess(res, summary, 'Sales summary retrieved.');
   })
 );
 
@@ -125,11 +143,45 @@ router.get(
 );
 
 router.get(
+  '/sales/:id/print',
+  requirePermission('sales', 'read'),
+  asyncHandler(async (req, res) => {
+    const [sale, shop] = await Promise.all([
+      salesService.getSaleById(req.params.id, { role_key: 'sales_staff', is_active: true, permissions: {} }),
+      settingsService.getShopSettings(),
+    ]);
+    const html = invoiceDocService.buildA4InvoiceHtml(sale, shop);
+    if (req.query.format === 'html') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(html);
+    }
+    return sendSuccess(res, { invoice_number: sale.invoice_number, html, sale });
+  })
+);
+
+router.get(
   '/credit-notes/:id',
   requirePermission('sales', 'read'),
   asyncHandler(async (req, res) => {
     const cn = await creditNotesService.getCreditNoteById(req.params.id, req.user);
     return sendSuccess(res, cn);
+  })
+);
+
+router.get(
+  '/credit-notes/:id/print',
+  requirePermission('sales', 'read'),
+  asyncHandler(async (req, res) => {
+    const [cn, shop] = await Promise.all([
+      creditNotesService.getCreditNoteById(req.params.id, { role_key: 'sales_staff', is_active: true, permissions: {} }),
+      settingsService.getShopSettings(),
+    ]);
+    const html = invoiceDocService.buildCreditNoteHtml(cn, shop);
+    if (req.query.format === 'html') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(html);
+    }
+    return sendSuccess(res, { credit_note_number: cn.credit_note_number, html, credit_note: cn });
   })
 );
 

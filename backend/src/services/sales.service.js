@@ -70,6 +70,7 @@ async function previewPosSale(payload = {}, actor) {
         unit_price: l.unitPrice,
         line_discount_amount: l.lineDiscountAmount,
         allocated_invoice_discount: l.allocatedInvoiceDiscount,
+        tax_inclusive: l.taxInclusive,
         taxable_amount: l.taxableAmount,
         gst_rate: l.gstRate,
         cgst_amount: l.cgstAmount,
@@ -105,7 +106,24 @@ async function getSaleById(saleId, user) {
   );
 }
 
+function assertNoSensitiveCardCredentials(obj = {}) {
+  if (!obj || typeof obj !== 'object') return;
+  const bannedKeys = ['card_number', 'cardNumber', 'pan', 'cvv', 'cvc', 'pin_block', 'track_data'];
+  for (const k of bannedKeys) {
+    if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== '') {
+      throw new ValidationError('Do not transmit or store card numbers, CVV, or sensitive card credentials.', 'CARD_CREDENTIALS_FORBIDDEN');
+    }
+  }
+  if (String(obj.payment_method || '').toLowerCase() === 'card' && obj.reference) {
+    const digitsOnly = String(obj.reference).replace(/[\s-]/g, '');
+    if (/^\d{13,19}$/.test(digitsOnly)) {
+      throw new ValidationError('Use terminal RRN / auth code or last 4 digits only — never enter a full card number.', 'CARD_CREDENTIALS_FORBIDDEN');
+    }
+  }
+}
+
 function resolveSalePayments(payload, grandTotal, hasCustomer) {
+  assertNoSensitiveCardCredentials(payload);
   let rawPayments = Array.isArray(payload.payments) && payload.payments.length
     ? payload.payments
     : payload.paid_amount !== undefined
@@ -117,9 +135,13 @@ function resolveSalePayments(payload, grandTotal, hasCustomer) {
   let totalPaidRaw = 0;
   const normalizedPayments = [];
   for (const p of rawPayments) {
+    assertNoSensitiveCardCredentials(p);
     const amt = round2(p.amount);
-    if (amt <= 0) continue;
-    if (String(p.payment_method).toLowerCase() === 'credit') continue; // Credit is unpaid balance
+    if (!Number.isFinite(amt) || amt < 0) {
+      throw new ValidationError('Payment amount must be a valid non-negative number.');
+    }
+    if (amt === 0) continue;
+    if (String(p.payment_method).toLowerCase() === 'credit') continue;
     totalPaidRaw = round2(totalPaidRaw + amt);
     normalizedPayments.push({
       payment_method: String(p.payment_method || 'cash').toLowerCase(),
@@ -188,6 +210,9 @@ async function createPosSale(payload = {}, actor) {
       const custRes = await client.query('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [payload.customer_id]);
       customer = custRes.rows[0];
       if (!customer) throw new NotFoundError('Selected customer not found.');
+      if (customer.status !== 'active') {
+        throw new ConflictError(`Customer "${customer.name}" is inactive and cannot be assigned to a new sale.`, 'CUSTOMER_INACTIVE');
+      }
     }
 
     const variantMap = await loadVariantMap(client, reqItems.map((i) => i.variant_id), true);
@@ -308,6 +333,23 @@ async function commitSaleLinesPaymentsAndLedgers(client, { createdSale, calc, pa
     );
   }
 
+  await writeAuditLog(client, {
+    actorId: actor.id,
+    actorName: actor.full_name,
+    approvedBy: calc.approvedByUserId,
+    action: 'SALE_COMPLETED',
+    entityType: 'sale',
+    entityId: createdSale.id,
+    summary: `Completed POS invoice ${createdSale.invoice_number} for Rs.${Number(calc.grandTotal).toFixed(2)} (${paymentPlan.paymentStatus}).`,
+    afterState: {
+      invoice_number: createdSale.invoice_number,
+      grand_total: calc.grandTotal,
+      paid_amount: paymentPlan.paidAmount,
+      balance_due: paymentPlan.balanceDue,
+      primary_payment_method: paymentPlan.primaryMethod,
+    },
+  });
+
   if (customer) {
     const newBal = round2(Number(customer.outstanding_balance) + paymentPlan.balanceDue);
     const newSpent = round2(Number(customer.total_spent) + calc.grandTotal);
@@ -336,30 +378,43 @@ async function commitSaleLinesPaymentsAndLedgers(client, { createdSale, calc, pa
 
 
 async function recordInvoicePayment(saleId, payload = {}, actor) {
+  assertNoSensitiveCardCredentials(payload);
   const amount = round2(payload.amount);
-  if (amount <= 0) throw new ValidationError('Payment amount must be greater than zero.');
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ValidationError('Payment amount must be greater than zero.');
+  }
+  const method = String(payload.payment_method || 'cash').toLowerCase();
 
-  return db.withTransaction(async (client) => {
+  const out = await db.withTransaction(async (client) => {
     if (payload.idempotency_key) {
       const dup = await client.query('SELECT * FROM sale_payments WHERE idempotency_key = $1', [payload.idempotency_key]);
-      if (dup.rows[0]) return { ...(await getSaleById(saleId, actor)), idempotentReplay: true };
+      if (dup.rows[0]) return { idempotentReplay: true, change_due: 0 };
     }
 
     const saleRes = await client.query('SELECT * FROM sales WHERE id = $1 FOR UPDATE', [saleId]);
     const sale = saleRes.rows[0];
     if (!sale) throw new NotFoundError('Invoice not found.');
     if (sale.status === 'cancelled') throw new ConflictError('Cannot record payment on a cancelled invoice.');
-    if (Number(sale.balance_due) <= 0) throw new ConflictError('This invoice is already fully paid.');
+    const currentDue = round2(sale.balance_due);
+    if (currentDue <= 0) throw new ConflictError('This invoice is already fully paid.');
 
-    const applied = round2(Math.min(Number(sale.balance_due), amount));
+    if (amount > currentDue + 0.009 && method !== 'cash') {
+      throw new ValidationError(
+        `Non-cash payment (Rs.${amount.toFixed(2)}) cannot exceed remaining invoice balance (Rs.${currentDue.toFixed(2)}).`,
+        'OVERPAYMENT_NOT_ALLOWED'
+      );
+    }
+
+    const applied = round2(Math.min(currentDue, amount));
+    const changeDue = method === 'cash' ? round2(Math.max(0, amount - applied)) : 0;
     const nextPaid = round2(Number(sale.paid_amount) + applied);
-    const nextDue = round2(Number(sale.balance_due) - applied);
+    const nextDue = round2(currentDue - applied);
     const nextStatus = nextDue <= 0 ? 'paid' : 'partial';
 
     await client.query(
       `INSERT INTO sale_payments (sale_id, payment_method, amount, reference, notes, idempotency_key, created_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [saleId, payload.payment_method || 'cash', applied, String(payload.reference || '').trim(), String(payload.notes || '').trim(), payload.idempotency_key || null, actor.id]
+      [saleId, method, applied, String(payload.reference || '').trim(), String(payload.notes || '').trim(), payload.idempotency_key || null, actor.id]
     );
     await client.query(
       'UPDATE sales SET paid_amount = $2, balance_due = $3, payment_status = $4, updated_at = NOW() WHERE id = $1',
@@ -376,16 +431,58 @@ async function recordInvoicePayment(saleId, payload = {}, actor) {
           `INSERT INTO customer_ledger
             (customer_id, entry_type, debit_amount, credit_amount, balance_after, payment_method, reference_type, reference_id, reference_number, notes, created_by)
            VALUES ($1,'payment_received',0,$2,$3,$4,'sale',$5,$6,'Invoice balance settlement',$7)`,
-          [cust.id, applied, nextCustBal, payload.payment_method || 'cash', sale.id, sale.invoice_number, actor.id]
+          [cust.id, applied, nextCustBal, method, sale.id, sale.invoice_number, actor.id]
         );
       }
     }
 
-    return stripFinancialFields(
-      { ...(await client.query('SELECT * FROM sales WHERE id = $1', [saleId])).rows[0] },
-      actor
-    );
+    await writeAuditLog(client, {
+      actorId: actor.id,
+      actorName: actor.full_name,
+      action: 'INVOICE_PAYMENT_RECORDED',
+      entityType: 'sale',
+      entityId: saleId,
+      summary: `Recorded Rs.${applied.toFixed(2)} (${method}) against invoice ${sale.invoice_number}. Remaining due: Rs.${nextDue.toFixed(2)}.`,
+    });
+
+    return { idempotentReplay: false, change_due: changeDue };
   });
+
+  const updatedSale = await getSaleById(saleId, actor);
+  return { ...updatedSale, change_due: out.change_due, idempotentReplay: out.idempotentReplay };
+}
+
+async function getSalesSummary(filters = {}) {
+  const conds = [];
+  const params = [];
+  if (filters.from) { params.push(new Date(filters.from)); conds.push(`sale_date >= $${params.length}`); }
+  if (filters.to) { params.push(new Date(filters.to)); conds.push(`sale_date <= $${params.length}`); }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+
+  const [kpiRes, cnRes] = await Promise.all([
+    db.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE status <> 'cancelled')::int AS total_invoices,
+         COUNT(*) FILTER (WHERE status = 'cancelled')::int AS cancelled_count,
+         COALESCE(SUM(grand_total) FILTER (WHERE status <> 'cancelled'), 0)::numeric(14,2) AS gross_sales,
+         COALESCE(SUM(paid_amount) FILTER (WHERE status <> 'cancelled'), 0)::numeric(14,2) AS total_collected,
+         COALESCE(SUM(balance_due) FILTER (WHERE status <> 'cancelled'), 0)::numeric(14,2) AS balance_due_total,
+         COALESCE(SUM(returned_total) FILTER (WHERE status <> 'cancelled'), 0)::numeric(14,2) AS returned_total
+       FROM sales ${where}`,
+      params
+    ),
+    db.query('SELECT COUNT(*)::int AS credit_notes_count FROM credit_notes'),
+  ]);
+
+  return {
+    ...kpiRes.rows[0],
+    credit_notes_count: cnRes.rows[0]?.credit_notes_count || 0,
+  };
+}
+
+async function listActivePaymentMethods() {
+  const res = await db.query('SELECT * FROM payment_methods WHERE is_active = TRUE ORDER BY sort_order ASC, name ASC');
+  return res.rows;
 }
 
 async function listSales(filters = {}, user) {
@@ -454,6 +551,8 @@ module.exports = {
   createPosSale,
   getSaleById,
   listSales,
+  getSalesSummary,
+  listActivePaymentMethods,
   recordInvoicePayment,
   sendInvoiceOverWhatsapp,
 };

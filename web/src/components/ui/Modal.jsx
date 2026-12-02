@@ -111,7 +111,7 @@ export function ConfirmDialog({
   );
 }
 
-export function Drawer({ open, onClose, title, subtitle = '', side = 'right', footer = null, children }) {
+export function Drawer({ open, onClose, title, subtitle = '', description = '', width = 'max-w-md', side = 'right', footer = null, children }) {
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (e) => {
@@ -122,6 +122,7 @@ export function Drawer({ open, onClose, title, subtitle = '', side = 'right', fo
   }, [open, onClose]);
 
   if (!open) return null;
+  const sub = subtitle || description;
 
   return (
     <div
@@ -135,14 +136,15 @@ export function Drawer({ open, onClose, title, subtitle = '', side = 'right', fo
     >
       <div
         className={cn(
-          'flex h-[100dvh] w-full max-w-md flex-col bg-white shadow-2xl border-[#E5E2DC]',
+          'flex h-[100dvh] w-full flex-col bg-white shadow-2xl border-[#E5E2DC]',
+          width,
           side === 'right' ? 'ml-auto border-l' : 'mr-auto border-r'
         )}
       >
         <div className="flex items-center justify-between gap-3 border-b border-[#E5E2DC] px-5 py-4">
           <div>
             <h2 className="font-display text-base font-semibold text-[#14181F]">{title}</h2>
-            {subtitle ? <p className="mt-0.5 text-xs text-[#525866]">{subtitle}</p> : null}
+            {sub ? <p className="mt-0.5 text-xs text-[#525866]">{sub}</p> : null}
           </div>
           <button
             type="button"
